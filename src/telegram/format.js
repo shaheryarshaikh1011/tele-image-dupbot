@@ -13,7 +13,7 @@ export function escapeHtml(value) {
 export function messageLink(chat, messageId) {
   if (!chat || !messageId) return null;
   if (chat.username) return `https://t.me/${chat.username}/${messageId}`;
-  const id = String(chat.id ?? chat._id ?? '');
+  const id = String(chat.id ?? '');
   if (id.startsWith('-100')) return `https://t.me/c/${id.slice(4)}/${messageId}`;
   return null;
 }

@@ -13,38 +13,44 @@ export const AUDIT = Object.freeze({
   analysisFailed: 'analysis_failed',
 });
 
+const json = (v) => (v == null ? null : JSON.stringify(v));
+
 /**
  * Append-only moderation history. Stores metadata only — never copies of users' videos.
  */
-export function createAuditService({ cols, logger }) {
+export function createAuditService({ db, logger }) {
   return {
     async record(event) {
-      const doc = {
-        groupId: event.groupId,
-        type: event.type,
-        actorId: event.actorId ?? null,
-        originalMessageId: event.originalMessageId ?? null,
-        duplicateMessageId: event.duplicateMessageId ?? null,
-        uploaderId: event.uploaderId ?? null,
-        approvalId: event.approvalId ?? null,
-        detectionMethod: event.detectionMethod ?? null,
-        score: event.score ?? null,
-        action: event.action ?? null,
-        deletionResult: event.deletionResult ?? null,
-        details: event.details ?? null,
-        createdAt: new Date(),
-      };
+      const params = [
+        event.groupId,
+        event.type,
+        event.actorId ?? null,
+        event.originalMessageId ?? null,
+        event.duplicateMessageId ?? null,
+        event.uploaderId ?? null,
+        event.approvalId ?? null,
+        event.detectionMethod ?? null,
+        event.score ?? null,
+        event.action ?? null,
+        json(event.deletionResult),
+        json(event.details),
+      ];
       try {
-        await cols.audit.insertOne(doc);
+        return await db.one(
+          `insert into audit_logs (group_id, type, actor_id, original_message_id, duplicate_message_id, uploader_id,
+                                   approval_id, detection_method, score, action, deletion_result, details)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning *`,
+          params,
+        );
       } catch (err) {
         // Auditing must never break moderation, but a failure is worth shouting about.
-        logger.error('audit write failed', { err, event: doc });
+        logger.error('audit write failed', { err, event: { ...event, details: undefined } });
+        return null;
       }
-      return doc;
     },
 
-    async recent(groupId, limit = 10) {
-      return cols.audit.find({ groupId }).sort({ createdAt: -1 }).limit(limit).toArray();
+    recent(groupId, limit = 10) {
+      return db.query('select * from audit_logs where group_id = $1 order by created_at desc, id desc limit $2', [groupId, limit]);
     },
   };
 }

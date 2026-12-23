@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { isDuplicateKeyError } from '../db.js';
+import { isUniqueViolation } from '../db.js';
 import { escapeHtml, formatPercent, linkOrText, messageLink, userMention } from '../telegram/format.js';
 import { isForbiddenError, isMessageNotModified, safeCall, telegramErrorDescription } from '../telegram/safeCall.js';
 import { isGroupAdmin, listGroupAdmins } from './admins.js';
@@ -81,7 +81,7 @@ export function renderApprovalText(req, { includeGroup = false } = {}) {
 
 /**
  * @param {object} deps
- * @param {*} deps.cols
+ * @param {*} deps.db
  * @param {*} deps.telegram Telegraf `Telegram` instance (or test double)
  * @param {*} deps.config
  * @param {*} deps.logger
@@ -90,7 +90,7 @@ export function renderApprovalText(req, { includeGroup = false } = {}) {
  * @param {ReturnType<import('./fingerprints.js').createFingerprintService>} deps.fingerprints
  * @param {(fn: () => Promise<any>) => Promise<any>} [deps.throttle]
  */
-export function createApprovalService({ cols, telegram, config, logger, audit, users, fingerprints, throttle = (fn) => fn() }) {
+export function createApprovalService({ db, telegram, config, logger, audit, users, fingerprints, throttle = (fn) => fn() }) {
   const retentionMs = config.recordRetentionDays * 86_400_000;
   const send = (fn) => throttle(() => safeCall(fn));
 
@@ -107,7 +107,7 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
           }),
         );
       } catch (err) {
-        if (!isMessageNotModified(err)) logger.warn('could not update approval message', { err, approvalId: req._id, chatId: n.chatId });
+        if (!isMessageNotModified(err)) logger.warn('could not update approval message', { err, approvalId: req.id, chatId: n.chatId });
       }
     }
   }
@@ -125,7 +125,7 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
             parse_mode: 'HTML',
             link_preview_options: { is_disabled: true },
             reply_parameters: { message_id: req.duplicateMessageId, allow_sending_without_reply: true },
-            reply_markup: approvalKeyboard(req._id),
+            reply_markup: approvalKeyboard(req.id),
           }),
         );
         notifications.push({ kind: 'group', chatId: req.groupId, messageId: msg.message_id });
@@ -150,41 +150,46 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
             telegram.sendMessage(userId, renderApprovalText(req, { includeGroup: true }), {
               parse_mode: 'HTML',
               link_preview_options: { is_disabled: true },
-              reply_markup: approvalKeyboard(req._id),
+              reply_markup: approvalKeyboard(req.id),
             }),
           );
           recipients.push(userId);
           notifications.push({ kind: 'private', chatId: userId, messageId: msg.message_id });
         } catch (err) {
           if (isForbiddenError(err)) await users.markUnreachable(userId);
-          else logger.warn('private approval request failed', { err, userId, approvalId: req._id });
+          else logger.warn('private approval request failed', { err, userId, approvalId: req.id });
         }
       }
     }
 
-    await cols.approvals.updateOne({ _id: req._id }, { $set: { recipients, notifications } });
-    if (!notifications.length) logger.warn('approval request has no delivered notifications', { approvalId: req._id });
+    await db.query('update approval_requests set recipients = $2, notifications = $3 where id = $1', [
+      req.id,
+      JSON.stringify(recipients),
+      JSON.stringify(notifications),
+    ]);
+    if (!notifications.length) logger.warn('approval request has no delivered notifications', { approvalId: req.id });
     return { ...req, recipients, notifications };
   }
 
   async function finalize(req, statusLabel) {
-    await cols.approvals.updateOne({ _id: req._id }, { $set: { purgeAt: new Date(Date.now() + retentionMs) } });
+    await db.query('update approval_requests set purge_at = $2 where id = $1', [req.id, new Date(Date.now() + retentionMs)]);
     await refreshNotifications(req);
-    logger.info(`approval ${statusLabel}`, { approvalId: req._id, groupId: req.groupId, decision: req.decision ?? null });
+    logger.info(`approval ${statusLabel}`, { approvalId: req.id, groupId: req.groupId, decision: req.decision ?? null });
   }
 
   async function expireOne(id) {
-    const now = new Date();
-    const expired = await cols.approvals.findOneAndUpdate(
-      { _id: id, status: APPROVAL_STATUS.pending, expiresAt: { $lte: now } },
-      { $set: { status: APPROVAL_STATUS.expired, resolvedAt: now } },
-      { returnDocument: 'after' },
+    // Conditional update: only one caller (sweeper or a late click) can expire a request.
+    const expired = await db.one(
+      `update approval_requests set status = 'expired', resolved_at = now()
+       where id = $1 and status = 'pending' and expires_at <= now()
+       returning *`,
+      [id],
     );
     if (!expired) return null;
     await audit.record({
       groupId: expired.groupId,
       type: AUDIT.requestExpired,
-      approvalId: expired._id,
+      approvalId: expired.id,
       originalMessageId: expired.originalMessageId,
       duplicateMessageId: expired.duplicateMessageId,
       uploaderId: expired.uploaderId,
@@ -204,8 +209,8 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
     async create({ group, original, duplicate, detectionMethod, score, details }) {
       const now = new Date();
       const req = {
-        _id: crypto.randomBytes(9).toString('base64url'),
-        groupId: group._id,
+        id: crypto.randomBytes(9).toString('base64url'),
+        groupId: group.id,
         groupTitle: group.title ?? null,
         groupUsername: group.username ?? null,
         originalMessageId: original.messageId,
@@ -227,15 +232,36 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
         purgeAt: null,
       };
       try {
-        await cols.approvals.insertOne(req);
+        await db.query(
+          `insert into approval_requests
+             (id, group_id, group_title, group_username, original_message_id, duplicate_message_id, uploader_id,
+              uploader_name, detection_method, score, details, status, created_at, expires_at)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', $12, $13)`,
+          [
+            req.id,
+            req.groupId,
+            req.groupTitle,
+            req.groupUsername,
+            req.originalMessageId,
+            req.duplicateMessageId,
+            req.uploaderId,
+            req.uploaderName,
+            req.detectionMethod,
+            req.score,
+            req.details == null ? null : JSON.stringify(req.details),
+            req.createdAt,
+            req.expiresAt,
+          ],
+        );
       } catch (err) {
-        if (isDuplicateKeyError(err)) return null;
+        // One request per suspected duplicate (e.g. Telegram redelivered the update).
+        if (isUniqueViolation(err)) return null;
         throw err;
       }
       await audit.record({
         groupId: req.groupId,
         type: AUDIT.duplicateDetected,
-        approvalId: req._id,
+        approvalId: req.id,
         originalMessageId: req.originalMessageId,
         duplicateMessageId: req.duplicateMessageId,
         uploaderId: req.uploaderId,
@@ -252,7 +278,7 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
      * @returns {Promise<{ ok: boolean, message: string }>} message is shown as the callback answer
      */
     async decide({ approvalId, decision, user }) {
-      const req = await cols.approvals.findOne({ _id: approvalId });
+      const req = await db.one('select * from approval_requests where id = $1', [approvalId]);
       if (!req) return { ok: false, message: 'This request no longer exists.' };
       if (req.status === APPROVAL_STATUS.expired) return { ok: false, message: 'This request has expired; the video was kept.' };
       if (req.status === APPROVAL_STATUS.resolved) return { ok: false, message: 'Already resolved by another admin.' };
@@ -266,20 +292,13 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
         return { ok: false, message: 'Only current admins of this group can decide.' };
       }
 
-      const now = new Date();
-      const resolved = await cols.approvals.findOneAndUpdate(
-        { _id: approvalId, status: APPROVAL_STATUS.pending, expiresAt: { $gt: now } },
-        {
-          $set: {
-            status: APPROVAL_STATUS.resolved,
-            decision,
-            decidedBy: user.id,
-            decidedByName: user.first_name ?? user.username ?? null,
-            decidedAt: now,
-            resolvedAt: now,
-          },
-        },
-        { returnDocument: 'after' },
+      // First valid decision wins: the row only changes while it is still pending and unexpired.
+      const resolved = await db.one(
+        `update approval_requests set
+           status = 'resolved', decision = $2, decided_by = $3, decided_by_name = $4, decided_at = now(), resolved_at = now()
+         where id = $1 and status = 'pending' and expires_at > now()
+         returning *`,
+        [approvalId, decision, user.id, user.first_name ?? user.username ?? null],
       );
       if (!resolved) return { ok: false, message: 'Already resolved by another admin.' };
 
@@ -308,7 +327,7 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
         }
         const gone = deletionResult.ok || /message to delete not found/i.test(deletionResult.error ?? '');
         if (gone) await fingerprints.markDeleted(resolved.groupId, resolved.duplicateMessageId);
-        await cols.approvals.updateOne({ _id: approvalId }, { $set: { deletionResult } });
+        await db.query('update approval_requests set deletion_result = $2 where id = $1', [approvalId, JSON.stringify(deletionResult)]);
         await audit.record({
           groupId: resolved.groupId,
           type: AUDIT.deletionResult,
@@ -336,21 +355,21 @@ export function createApprovalService({ cols, telegram, config, logger, audit, u
 
     /** Expire every overdue pending request (no response → keep the video). */
     async expireDue({ batchSize = 50 } = {}) {
-      const due = await cols.approvals
-        .find({ status: APPROVAL_STATUS.pending, expiresAt: { $lte: new Date() } })
-        .sort({ expiresAt: 1 })
-        .limit(batchSize)
-        .toArray();
+      const due = await db.query(
+        `select id from approval_requests where status = 'pending' and expires_at <= now() order by expires_at limit $1`,
+        [batchSize],
+      );
       let count = 0;
       for (const req of due) {
         // eslint-disable-next-line no-await-in-loop
-        if (await expireOne(req._id)) count += 1;
+        if (await expireOne(req.id)) count += 1;
       }
       return count;
     },
 
-    pendingCount(groupId) {
-      return cols.approvals.countDocuments({ groupId, status: APPROVAL_STATUS.pending });
+    async pendingCount(groupId) {
+      const row = await db.one(`select count(*)::int as n from approval_requests where group_id = $1 and status = 'pending'`, [groupId]);
+      return row.n;
     },
   };
 }

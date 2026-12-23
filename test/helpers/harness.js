@@ -3,9 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../../src/app.js';
 import { loadConfig } from '../../src/config.js';
-import { collectionsFor, ensureIndexes } from '../../src/db.js';
+import pg from 'pg';
+import { createDb } from '../../src/db.js';
 import { silentLogger } from '../../src/logger.js';
-import { FakeDb } from './fakeMongo.js';
 import { startFakeTelegram } from './fakeTelegram.js';
 
 export const GROUP = { id: -1001234567890, type: 'supergroup', title: 'Test Group' };
@@ -15,6 +15,23 @@ export const MEMBER = { id: 3, is_bot: false, first_name: 'Mia' };
 
 let updateId = 0;
 
+// A real PostgreSQL server (Supabase runs Postgres). Each harness gets its own throwaway database.
+export const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL || 'postgresql://postgres@127.0.0.1:54329/postgres';
+
+async function adminQuery(sql) {
+  const client = new pg.Client({ connectionString: TEST_DATABASE_URL });
+  try {
+    await client.connect();
+  } catch (err) {
+    throw new Error(`Tests need PostgreSQL at TEST_DATABASE_URL (${TEST_DATABASE_URL}): ${err.message}`);
+  }
+  try {
+    await client.query(sql);
+  } finally {
+    await client.end();
+  }
+}
+
 /**
  * Build the full application against an in-memory database and a fake Telegram API server.
  * `files` maps Telegram file_id -> local video path for the download seam.
@@ -22,15 +39,25 @@ let updateId = 0;
 export async function createHarness({ env = {}, files = {} } = {}) {
   const api = await startFakeTelegram();
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dupbot-test-'));
-  const config = loadConfig({ BOT_TOKEN: 'TEST:TOKEN', MONGODB_URI: 'mongodb://fake', TEMP_DIR: tempDir, FRAME_SAMPLES: '8', ...env });
-  const db = new FakeDb();
-  const cols = collectionsFor(db);
-  await ensureIndexes(cols);
+  const dbName = `dupbot_test_${process.pid}_${Math.random().toString(36).slice(2, 10)}`;
+  await adminQuery(`create database ${dbName}`);
+  const url = new URL(TEST_DATABASE_URL);
+  url.pathname = `/${dbName}`;
+  const config = loadConfig({
+    BOT_TOKEN: 'TEST:TOKEN',
+    DATABASE_URL: url.toString(),
+    DATABASE_SSL: 'disable',
+    TEMP_DIR: tempDir,
+    FRAME_SAMPLES: '8',
+    ...env,
+  });
+  const db = createDb(config, silentLogger);
+  await db.migrate();
 
   const downloads = [];
   const app = createApp({
     config,
-    cols,
+    db,
     logger: silentLogger,
     telegrafOptions: { telegram: { apiRoot: api.apiRoot } },
     overrides: {
@@ -51,8 +78,14 @@ export async function createHarness({ env = {}, files = {} } = {}) {
   const h = {
     api,
     app,
-    cols,
+    db,
     config,
+    /** First row (camelCase) of a query, or null. */
+    one: (sql, params) => db.one(sql, params),
+    rows: (sql, params) => db.query(sql, params),
+    async count(table, where = 'true', params = []) {
+      return (await db.one(`select count(*)::int as n from ${table} where ${where}`, params)).n;
+    },
     files,
     downloads,
     tempDir,
@@ -107,10 +140,12 @@ export async function createHarness({ env = {}, files = {} } = {}) {
       api.reset();
     },
 
-    lastApproval: async () => (await cols.approvals.find({}).sort({ createdAt: -1 }).limit(1).toArray())[0],
+    lastApproval: () => db.one('select * from approval_requests order by created_at desc limit 1'),
 
     async close() {
       await app.stopBackground().catch(() => {});
+      await db.close();
+      await adminQuery(`drop database if exists ${dbName} with (force)`);
       await api.close();
       await fs.rm(tempDir, { recursive: true, force: true });
     },

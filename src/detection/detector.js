@@ -111,7 +111,7 @@ export function createDetector({ config, logger, telegram, groups, fingerprints,
      * @returns {Promise<{ outcome: string, approvalId?: string }>}
      */
     async handleNewVideo({ group, message, video, enqueue }) {
-      const groupId = group._id;
+      const groupId = group.id;
       const fp = await fingerprints.recordSeen({
         groupId,
         messageId: message.message_id,
@@ -131,7 +131,7 @@ export function createDetector({ config, logger, telegram, groups, fingerprints,
           score: 1,
           details: { fileUniqueId: video.fileUniqueId },
         });
-        return { outcome: 'exact_match', approvalId: req?._id };
+        return { outcome: 'exact_match', approvalId: req?.id };
       }
 
       const check = analysable(fp);
@@ -212,7 +212,7 @@ export function createDetector({ config, logger, telegram, groups, fingerprints,
           threshold,
         },
       });
-      return { outcome: 'visual_match', approvalId: req?._id ?? null, score: best.result.score, compared };
+      return { outcome: 'visual_match', approvalId: req?.id ?? null, score: best.result.score, compared };
     },
 
     /** Called by the queue when a job is out of retries, for audit visibility. */

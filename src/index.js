@@ -2,7 +2,7 @@ import http from 'node:http';
 import { createApp } from './app.js';
 import { ALLOWED_UPDATES, registerCommands } from './bot/index.js';
 import { ConfigError, loadConfig } from './config.js';
-import { connectMongo } from './db.js';
+import { createDb } from './db.js';
 import { runProcess } from './detection/ffmpeg.js';
 import { createLogger } from './logger.js';
 
@@ -44,8 +44,11 @@ async function main() {
   const logger = createLogger(config.logLevel, { service: 'tele-dupbot' });
 
   await checkFfmpeg(config, logger);
-  const mongo = await connectMongo(config, logger);
-  const app = createApp({ config, cols: mongo.cols, logger });
+  const db = createDb(config, logger);
+  await db.query('select 1'); // fail fast on a bad DATABASE_URL
+  logger.info('database connected');
+  if (config.autoMigrate) await db.migrate();
+  const app = createApp({ config, db, logger });
 
   let polling = false;
   const health = config.port ? startHealthServer(config.port, () => ({ ok: polling, polling }), logger) : null;
@@ -78,7 +81,7 @@ async function main() {
     }
     await app.stopBackground();
     health?.close();
-    await mongo.client.close();
+    await db.close();
     process.exit(0);
   };
   process.once('SIGINT', () => shutdown('SIGINT'));

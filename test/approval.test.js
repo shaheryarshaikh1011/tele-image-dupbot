@@ -21,8 +21,8 @@ describe('approval workflow (exact duplicates)', () => {
 
   test('first upload is just recorded; nothing is downloaded or flagged', async () => {
     await h.postVideo(MEMBER, { fileId: 'a1', fileUniqueId: 'same' });
-    assert.equal(await h.cols.fingerprints.countDocuments({}), 1);
-    assert.equal(await h.cols.approvals.countDocuments({}), 0);
+    assert.equal(await h.count('media_fingerprints'), 1);
+    assert.equal(await h.count('approval_requests'), 0);
     assert.equal(h.downloads.length, 0);
     assert.equal(h.api.callsTo('sendMessage').length, 0);
   });
@@ -45,14 +45,14 @@ describe('approval workflow (exact duplicates)', () => {
     assert.deepEqual(dms, [OWNER.id, ADMIN.id].sort(), 'owner and admin who started the bot get DMs');
     for (const m of sent) {
       const buttons = m.reply_markup.inline_keyboard[0].map((b) => b.callback_data);
-      assert.deepEqual(buttons, [approvalCallbackData(req._id, 'delete'), approvalCallbackData(req._id, 'keep')]);
+      assert.deepEqual(buttons, [approvalCallbackData(req.id, 'delete'), approvalCallbackData(req.id, 'keep')]);
     }
     const ttl = new Date(req.expiresAt) - new Date(req.createdAt);
     assert.equal(ttl, 5 * 3_600_000, 'five hour expiry');
   });
 
   test('admins who never started the bot privately are not messaged', async () => {
-    await h.cols.users.updateOne({ _id: ADMIN.id }, { $set: { privateChatOpen: false } });
+    await h.rows('update users set private_chat_open = false where id = $1', [ADMIN.id]);
     await postExactDuplicate();
     const dms = h.api.callsTo('sendMessage').filter((m) => m.chat_id > 0).map((m) => m.chat_id);
     assert.deepEqual(dms, [OWNER.id]);
@@ -61,7 +61,7 @@ describe('approval workflow (exact duplicates)', () => {
   test('a user who blocked the bot is marked unreachable', async () => {
     h.api.failWhen('sendMessage', (p) => p.chat_id === OWNER.id, 403, 'Forbidden: bot was blocked by the user');
     await postExactDuplicate();
-    const owner = await h.cols.users.findOne({ _id: OWNER.id });
+    const owner = await h.one('select * from users where id = $1', [OWNER.id]);
     assert.equal(owner.privateChatOpen, false);
     const req = await h.lastApproval();
     assert.deepEqual(req.recipients, [ADMIN.id]);
@@ -70,7 +70,7 @@ describe('approval workflow (exact duplicates)', () => {
   test('non-admin clicks are rejected and nothing is deleted', async () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
-    await h.click(MEMBER, approvalCallbackData(req._id, 'delete'));
+    await h.click(MEMBER, approvalCallbackData(req.id, 'delete'));
     const answer = h.api.callsTo('answerCallbackQuery').at(-1);
     assert.match(answer.text, /Only current admins/);
     assert.equal(answer.show_alert, true);
@@ -81,7 +81,7 @@ describe('approval workflow (exact duplicates)', () => {
   test('admin Delete removes only the duplicate, updates every notice, and is audited', async () => {
     const { original, duplicate } = await postExactDuplicate();
     const req = await h.lastApproval();
-    await h.click(ADMIN, approvalCallbackData(req._id, 'delete'));
+    await h.click(ADMIN, approvalCallbackData(req.id, 'delete'));
 
     assert.deepEqual(h.api.state.deleted, [{ chatId: GROUP.id, messageId: duplicate }]);
     assert.ok(!h.api.state.deleted.some((d) => d.messageId === original), 'original never deleted');
@@ -100,12 +100,12 @@ describe('approval workflow (exact duplicates)', () => {
       assert.match(e.text, /deleted/);
     }
 
-    const fp = await h.cols.fingerprints.findOne({ messageId: duplicate });
+    const fp = await h.one('select * from media_fingerprints where message_id = $1', [duplicate]);
     assert.equal(fp.deleted, true, 'deleted copies are excluded from future matching');
 
-    const types = (await h.cols.audit.find({ groupId: GROUP.id }).toArray()).map((a) => a.type);
+    const types = (await h.rows('select type from audit_logs where group_id = $1', [GROUP.id])).map((a) => a.type);
     for (const t of ['duplicate_detected', 'decision_delete', 'deletion_result']) assert.ok(types.includes(t), t);
-    const del = await h.cols.audit.findOne({ type: 'deletion_result' });
+    const del = await h.one(`select * from audit_logs where type = 'deletion_result'`);
     assert.equal(del.actorId, ADMIN.id);
     assert.equal(del.originalMessageId, original);
     assert.equal(del.duplicateMessageId, duplicate);
@@ -116,8 +116,8 @@ describe('approval workflow (exact duplicates)', () => {
   test('first decision wins; later clicks are rejected', async () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
-    await h.click(OWNER, approvalCallbackData(req._id, 'keep'));
-    await h.click(ADMIN, approvalCallbackData(req._id, 'delete'));
+    await h.click(OWNER, approvalCallbackData(req.id, 'keep'));
+    await h.click(ADMIN, approvalCallbackData(req.id, 'delete'));
     const answers = h.api.callsTo('answerCallbackQuery');
     assert.match(answers.at(-1).text, /Already resolved/);
     assert.equal(h.api.state.deleted.length, 0);
@@ -130,12 +130,12 @@ describe('approval workflow (exact duplicates)', () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
     await Promise.all([
-      h.click(OWNER, approvalCallbackData(req._id, 'delete')),
-      h.click(ADMIN, approvalCallbackData(req._id, 'delete')),
-      h.click(ADMIN, approvalCallbackData(req._id, 'keep')),
+      h.click(OWNER, approvalCallbackData(req.id, 'delete')),
+      h.click(ADMIN, approvalCallbackData(req.id, 'delete')),
+      h.click(ADMIN, approvalCallbackData(req.id, 'keep')),
     ]);
     assert.ok(h.api.state.deleted.length <= 1, 'never deleted twice');
-    const decisions = await h.cols.audit.countDocuments({ type: { $in: ['decision_delete', 'decision_keep'] } });
+    const decisions = await h.count('audit_logs', `type in ('decision_delete', 'decision_keep')`);
     assert.equal(decisions, 1);
   });
 
@@ -143,7 +143,7 @@ describe('approval workflow (exact duplicates)', () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
     h.api.setMember(GROUP.id, ADMIN, 'member');
-    await h.click(ADMIN, approvalCallbackData(req._id, 'delete'));
+    await h.click(ADMIN, approvalCallbackData(req.id, 'delete'));
     assert.equal(h.api.state.deleted.length, 0);
     assert.equal((await h.lastApproval()).status, 'pending');
   });
@@ -152,11 +152,11 @@ describe('approval workflow (exact duplicates)', () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
     h.api.failNext('deleteMessage', 400, "Bad Request: message can't be deleted");
-    await h.click(OWNER, approvalCallbackData(req._id, 'delete'));
+    await h.click(OWNER, approvalCallbackData(req.id, 'delete'));
     const after = await h.lastApproval();
     assert.equal(after.deletionResult.ok, false);
     assert.match(after.deletionResult.error, /can't be deleted/);
-    const audit = await h.cols.audit.findOne({ type: 'deletion_result' });
+    const audit = await h.one(`select * from audit_logs where type = 'deletion_result'`);
     assert.equal(audit.deletionResult.ok, false);
     assert.match(h.api.callsTo('answerCallbackQuery').at(-1).text, /could not delete/);
   });
@@ -164,16 +164,16 @@ describe('approval workflow (exact duplicates)', () => {
   test('no response within the expiry window keeps the video', async () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
-    await h.cols.approvals.updateOne({ _id: req._id }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+    await h.rows(`update approval_requests set expires_at = now() - interval '1 second' where id = $1`, [req.id]);
     const expired = await h.app.services.approvals.expireDue();
     assert.equal(expired, 1);
     const after = await h.lastApproval();
     assert.equal(after.status, 'expired');
     assert.equal(h.api.state.deleted.length, 0);
-    assert.ok(await h.cols.audit.findOne({ type: 'request_expired', action: 'kept_no_response' }));
+    assert.ok(await h.one(`select * from audit_logs where type = 'request_expired' and action = 'kept_no_response'`));
     for (const e of h.api.callsTo('editMessageText')) assert.match(e.text, /kept/);
 
-    await h.click(OWNER, approvalCallbackData(req._id, 'delete'));
+    await h.click(OWNER, approvalCallbackData(req.id, 'delete'));
     assert.match(h.api.callsTo('answerCallbackQuery').at(-1).text, /expired/);
     assert.equal(h.api.state.deleted.length, 0);
   });
@@ -181,8 +181,8 @@ describe('approval workflow (exact duplicates)', () => {
   test('a click after expiry but before the sweep also expires (never deletes)', async () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
-    await h.cols.approvals.updateOne({ _id: req._id }, { $set: { expiresAt: new Date(Date.now() - 1) } });
-    await h.click(OWNER, approvalCallbackData(req._id, 'delete'));
+    await h.rows(`update approval_requests set expires_at = now() - interval '1 millisecond' where id = $1`, [req.id]);
+    await h.click(OWNER, approvalCallbackData(req.id, 'delete'));
     assert.equal((await h.lastApproval()).status, 'expired');
     assert.equal(h.api.state.deleted.length, 0);
   });
@@ -193,7 +193,7 @@ describe('approval workflow (exact duplicates)', () => {
     const update = { message: { message_id: dupId, date: 1, chat: GROUP, from: MEMBER, video: { file_id: 'a2', file_unique_id: 'same', duration: 6 } } };
     await h.send(update);
     await h.send(update);
-    assert.equal(await h.cols.approvals.countDocuments({}), 1);
+    assert.equal(await h.count('approval_requests'), 1);
   });
 
   test('forged or malformed callback data is rejected', async () => {
@@ -210,7 +210,7 @@ describe('approval workflow (exact duplicates)', () => {
     await postExactDuplicate();
     const req = await h.lastApproval();
     await h.groupCommand(OWNER, '/disable');
-    await h.click(ADMIN, approvalCallbackData(req._id, 'delete'));
+    await h.click(ADMIN, approvalCallbackData(req.id, 'delete'));
     assert.equal(h.api.state.deleted.length, 1);
   });
 });
@@ -227,11 +227,11 @@ describe('group isolation and enable/disable', () => {
     await h.groupCommand(OWNER, '/disable');
     await h.postVideo(MEMBER, { fileId: 'a1', fileUniqueId: 'same' });
     await h.postVideo(MEMBER, { fileId: 'a2', fileUniqueId: 'same' });
-    assert.equal(await h.cols.fingerprints.countDocuments({}), 0);
-    assert.equal(await h.cols.jobs.countDocuments({}), 0);
+    assert.equal(await h.count('media_fingerprints'), 0);
+    assert.equal(await h.count('processing_jobs'), 0);
     await h.groupCommand(OWNER, '/enable');
     await h.postVideo(MEMBER, { fileId: 'a3', fileUniqueId: 'same' });
-    assert.equal(await h.cols.approvals.countDocuments({}), 0, 'videos posted while disabled are not history');
+    assert.equal(await h.count('approval_requests'), 0, 'videos posted while disabled are not history');
   });
 
   test('the same video in another group is not a duplicate', async () => {
@@ -239,7 +239,7 @@ describe('group isolation and enable/disable', () => {
     await h.setupEnabledGroup({ chat: OTHER_GROUP });
     await h.postVideo(MEMBER, { fileId: 'a1', fileUniqueId: 'same', chat: GROUP });
     await h.postVideo(MEMBER, { fileId: 'a2', fileUniqueId: 'same', chat: OTHER_GROUP });
-    assert.equal(await h.cols.approvals.countDocuments({}), 0);
+    assert.equal(await h.count('approval_requests'), 0);
     await h.postVideo(MEMBER, { fileId: 'a3', fileUniqueId: 'same', chat: OTHER_GROUP });
     const req = await h.lastApproval();
     assert.equal(req.groupId, OTHER_GROUP.id);
@@ -249,6 +249,6 @@ describe('group isolation and enable/disable', () => {
     await h.setupEnabledGroup();
     await h.send({ message: { message_id: h.nextMessageId(), date: 1, chat: GROUP, from: MEMBER, photo: [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }] } });
     await h.send({ message: { message_id: h.nextMessageId(), date: 1, chat: GROUP, from: MEMBER, text: 'hello' } });
-    assert.equal(await h.cols.fingerprints.countDocuments({}), 0);
+    assert.equal(await h.count('media_fingerprints'), 0);
   });
 });

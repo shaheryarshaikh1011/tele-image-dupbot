@@ -302,7 +302,7 @@ export function createBot({ token, telegrafOptions, services, config, logger }) 
     if (!group.enabled || group.active === false) return;
 
     const result = await detector.handleNewVideo({ group, message, video, enqueue: queue.enqueue });
-    logger.debug('video handled', { groupId: group._id, messageId: message.message_id, outcome: result.outcome });
+    logger.debug('video handled', { groupId: group.id, messageId: message.message_id, outcome: result.outcome });
   });
 
   bot.catch((err, ctx) => {

@@ -1,75 +1,94 @@
-import { MongoClient } from 'mongodb';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
 
-export const COLLECTIONS = Object.freeze({
-  groups: 'groups',
-  users: 'users',
-  fingerprints: 'media_fingerprints',
-  approvals: 'approval_requests',
-  jobs: 'processing_jobs',
-  audit: 'audit_logs',
-});
+// Telegram ids are 64-bit but always within JS's safe integer range, so read int8 as numbers.
+pg.types.setTypeParser(pg.types.builtins.INT8, (v) => Number(v));
+
+const MIGRATIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../supabase/migrations');
+
+/** snake_case row → camelCase object. */
+export function camelRow(row) {
+  if (!row) return null;
+  const out = {};
+  for (const [key, value] of Object.entries(row)) {
+    out[key.replace(/_([a-z])/g, (_m, c) => c.toUpperCase())] = value;
+  }
+  return out;
+}
+
+/** Postgres unique-constraint violation. */
+export function isUniqueViolation(err) {
+  return err?.code === '23505';
+}
 
 /**
- * Wrap a Mongo `Db` (or a compatible fake in tests) into named collection handles.
- * @param {import('mongodb').Db} db
+ * Supabase requires TLS. `DATABASE_SSL`:
+ *   - "require" (default): encrypted, without verifying the server certificate chain
+ *   - "verify": encrypted + verified (set DATABASE_SSL_CA to Supabase's CA certificate, PEM)
+ *   - "disable": plain TCP (local development / tests only)
  */
-export function collectionsFor(db) {
+export function sslOptions(config) {
+  if (config.databaseSsl === 'disable') return false;
+  if (config.databaseSsl === 'verify') return { rejectUnauthorized: true, ...(config.databaseSslCa ? { ca: config.databaseSslCa } : {}) };
+  return { rejectUnauthorized: false };
+}
+
+/**
+ * Thin wrapper over a pg Pool.
+ * @returns {{ pool: pg.Pool, query: (text: string, params?: any[]) => Promise<any[]>, one: (text: string, params?: any[]) => Promise<any|null>, migrate: () => Promise<void>, close: () => Promise<void> }}
+ */
+export function createDb(config, logger) {
+  // Strip sslmode from the URL: node-postgres would otherwise override the `ssl` option below.
+  const url = new URL(config.databaseUrl);
+  url.searchParams.delete('sslmode');
+  const pool = new pg.Pool({
+    connectionString: url.toString(),
+    ssl: sslOptions(config),
+    max: config.databasePoolSize,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
+    application_name: 'tele-dupbot',
+  });
+  pool.on('error', (err) => logger?.error('postgres pool error', { err }));
+
+  const query = async (text, params) => (await pool.query(text, params)).rows.map(camelRow);
+  const one = async (text, params) => (await query(text, params))[0] ?? null;
+
   return {
-    groups: db.collection(COLLECTIONS.groups),
-    users: db.collection(COLLECTIONS.users),
-    fingerprints: db.collection(COLLECTIONS.fingerprints),
-    approvals: db.collection(COLLECTIONS.approvals),
-    jobs: db.collection(COLLECTIONS.jobs),
-    audit: db.collection(COLLECTIONS.audit),
+    pool,
+    query,
+    one,
+    /** Apply every SQL file in supabase/migrations in name order. Files must be idempotent. */
+    async migrate() {
+      const files = (await fs.readdir(MIGRATIONS_DIR)).filter((f) => f.endsWith('.sql')).sort();
+      const client = await pool.connect();
+      try {
+        // Serialise concurrent starts (e.g. overlapping Railway deploys).
+        await client.query('select pg_advisory_lock(727274)');
+        for (const file of files) {
+          // eslint-disable-next-line no-await-in-loop
+          const sql = await fs.readFile(path.join(MIGRATIONS_DIR, file), 'utf8');
+          // eslint-disable-next-line no-await-in-loop
+          await client.query(sql);
+        }
+      } finally {
+        await client.query('select pg_advisory_unlock(727274)').catch(() => {});
+        client.release();
+      }
+      logger?.info('database schema up to date', { migrations: files.length });
+    },
+    close: () => pool.end(),
   };
 }
 
 /**
- * Create the indexes the application relies on. Idempotent.
- *
- * Retention notes (see plan §6):
- *  - approval_requests and processing_jobs carry a `purgeAt` field that is only set once a record
- *    reaches a terminal state; a TTL index removes them afterwards.
- *  - media_fingerprints and audit_logs deliberately have NO TTL index: their retention policy is
- *    still an open decision and must be configured explicitly.
+ * Remove finished approval requests and jobs whose retention period has passed (Postgres has
+ * no TTL indexes). Fingerprints and audit logs are deliberately never purged automatically.
  */
-export async function ensureIndexes(cols) {
-  await Promise.all([
-    cols.groups.createIndex({ enabled: 1 }),
-
-    cols.fingerprints.createIndex({ groupId: 1, messageId: 1 }, { unique: true }),
-    cols.fingerprints.createIndex({ groupId: 1, fileUniqueId: 1 }),
-    cols.fingerprints.createIndex({ groupId: 1, duration: 1 }),
-
-    cols.approvals.createIndex({ groupId: 1, duplicateMessageId: 1 }, { unique: true }),
-    cols.approvals.createIndex({ status: 1, expiresAt: 1 }),
-    cols.approvals.createIndex({ groupId: 1, createdAt: -1 }),
-    cols.approvals.createIndex({ purgeAt: 1 }, { expireAfterSeconds: 0 }),
-
-    cols.jobs.createIndex({ groupId: 1, messageId: 1 }, { unique: true }),
-    cols.jobs.createIndex({ status: 1, runAfter: 1, createdAt: 1 }),
-    cols.jobs.createIndex({ status: 1, lockedAt: 1 }),
-    cols.jobs.createIndex({ purgeAt: 1 }, { expireAfterSeconds: 0 }),
-
-    cols.audit.createIndex({ groupId: 1, createdAt: -1 }),
-  ]);
-}
-
-export async function connectMongo(config, logger) {
-  const client = new MongoClient(config.mongoUri, {
-    appName: 'tele-dupbot',
-    maxPoolSize: 10,
-    serverSelectionTimeoutMS: 15_000,
-  });
-  await client.connect();
-  const db = client.db(config.mongoDbName);
-  const cols = collectionsFor(db);
-  await ensureIndexes(cols);
-  logger.info('mongo connected', { db: config.mongoDbName });
-  return { client, db, cols };
-}
-
-/** True if the error is a Mongo duplicate-key error (E11000). */
-export function isDuplicateKeyError(err) {
-  return err?.code === 11000;
+export async function purgeExpiredRecords(db) {
+  const approvals = await db.query('delete from approval_requests where purge_at < now() returning id');
+  const jobs = await db.query('delete from processing_jobs where purge_at < now() returning id');
+  return { approvals: approvals.length, jobs: jobs.length };
 }

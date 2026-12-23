@@ -3,7 +3,7 @@ import path from 'node:path';
 
 /**
  * Configuration is read from environment variables only (Railway injects them).
- * Secrets (BOT_TOKEN, MONGODB_URI) must never be committed to source control.
+ * Secrets (BOT_TOKEN, DATABASE_URL) must never be committed to source control.
  */
 
 const SENSITIVITY_PRESETS = Object.freeze({
@@ -33,6 +33,14 @@ function readFloat(env, name, fallback, { min = -Infinity, max = Infinity } = {}
   return value;
 }
 
+function readEnum(env, name, fallback, allowed) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = raw.toLowerCase();
+  if (!allowed.includes(value)) throw new ConfigError(`${name} must be one of ${allowed.join(', ')} (got "${raw}")`);
+  return value;
+}
+
 export class ConfigError extends Error {
   constructor(message) {
     super(message);
@@ -49,7 +57,7 @@ export function loadConfig(env = process.env, { requireSecrets = true } = {}) {
   const missing = [];
   if (requireSecrets) {
     if (!env.BOT_TOKEN) missing.push('BOT_TOKEN');
-    if (!env.MONGODB_URI) missing.push('MONGODB_URI');
+    if (!env.DATABASE_URL && !env.SUPABASE_DB_URL) missing.push('DATABASE_URL');
   }
   if (missing.length) {
     throw new ConfigError(`Missing required environment variable(s): ${missing.join(', ')}`);
@@ -57,8 +65,13 @@ export function loadConfig(env = process.env, { requireSecrets = true } = {}) {
 
   const config = {
     botToken: env.BOT_TOKEN ?? '',
-    mongoUri: env.MONGODB_URI ?? '',
-    mongoDbName: env.MONGODB_DB || 'tele_dupbot',
+    // Supabase → Project Settings → Database → Connection string (use the Session pooler URI on
+    // IPv4-only hosts such as Railway).
+    databaseUrl: env.DATABASE_URL || env.SUPABASE_DB_URL || '',
+    databaseSsl: readEnum(env, 'DATABASE_SSL', 'require', ['require', 'verify', 'disable']),
+    databaseSslCa: env.DATABASE_SSL_CA ? env.DATABASE_SSL_CA.replace(/\\n/g, '\n') : null,
+    databasePoolSize: readInt(env, 'DATABASE_POOL_SIZE', 5, { min: 1, max: 50 }),
+    autoMigrate: readEnum(env, 'AUTO_MIGRATE', 'true', ['true', 'false']) === 'true',
     logLevel: env.LOG_LEVEL || 'info',
     port: env.PORT ? readInt(env, 'PORT', 0, { min: 1, max: 65535 }) : null,
 
@@ -89,7 +102,7 @@ export function loadConfig(env = process.env, { requireSecrets = true } = {}) {
     // Approval workflow
     approvalTtlMs: Math.round(readFloat(env, 'APPROVAL_TTL_HOURS', 5, { min: 0.01, max: 168 }) * 3_600_000),
     expirySweepIntervalMs: readInt(env, 'EXPIRY_SWEEP_INTERVAL_MS', 60_000, { min: 1000 }),
-    // How long resolved/expired approval requests and finished jobs are kept before Mongo TTL removes them.
+    // How long resolved/expired approval requests and finished jobs are kept before being purged.
     recordRetentionDays: readInt(env, 'RECORD_RETENTION_DAYS', 30, { min: 1 }),
 
     sensitivityPresets: SENSITIVITY_PRESETS,

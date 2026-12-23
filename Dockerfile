@@ -13,6 +13,8 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY src ./src
+# Schema migrations, applied automatically on startup (AUTO_MIGRATE=true).
+COPY supabase/migrations ./supabase/migrations
 
 # Temporary media lives here and is cleaned after every job.
 ENV TEMP_DIR=/tmp/tele-dupbot

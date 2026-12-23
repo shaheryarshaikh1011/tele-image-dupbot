@@ -9,6 +9,7 @@ import { createJobQueue } from './services/jobs.js';
 import { createStatsService } from './services/stats.js';
 import { createUserService } from './services/users.js';
 import { createThrottle } from './telegram/safeCall.js';
+import { purgeExpiredRecords } from './db.js';
 
 /**
  * Compose the application from its parts. Kept free of process-level concerns (signals, env,
@@ -16,12 +17,12 @@ import { createThrottle } from './telegram/safeCall.js';
  *
  * @param {object} opts
  * @param {*} opts.config
- * @param {*} opts.cols         collection handles (see db.js collectionsFor)
+ * @param {*} opts.db           database handle (see db.js createDb): { query, one, pool }
  * @param {*} opts.logger
  * @param {object} [opts.telegrafOptions]
  * @param {object} [opts.overrides] test seams: fingerprintVideo, download
  */
-export function createApp({ config, cols, logger, telegrafOptions, overrides = {} }) {
+export function createApp({ config, db, logger, telegrafOptions, overrides = {} }) {
   // The bot owns the Telegram client; services receive it lazily so tests can swap the transport.
   let bot;
   const telegram = new Proxy(
@@ -34,13 +35,13 @@ export function createApp({ config, cols, logger, telegrafOptions, overrides = {
     },
   );
 
-  const audit = createAuditService({ cols, logger });
-  const users = createUserService({ cols });
-  const groups = createGroupService({ cols });
-  const fingerprints = createFingerprintService({ cols, config });
-  const stats = createStatsService({ cols });
+  const audit = createAuditService({ db, logger });
+  const users = createUserService({ db });
+  const groups = createGroupService({ db });
+  const fingerprints = createFingerprintService({ db, config });
+  const stats = createStatsService({ db });
   const approvals = createApprovalService({
-    cols,
+    db,
     telegram,
     config,
     logger: logger.child({ component: 'approvals' }),
@@ -61,7 +62,7 @@ export function createApp({ config, cols, logger, telegrafOptions, overrides = {
     ...(overrides.download ? { download: overrides.download } : {}),
   });
   const queue = createJobQueue({
-    cols,
+    db,
     config,
     logger: logger.child({ component: 'queue' }),
     processJob: (job) => detector.processJob(job),
@@ -77,6 +78,7 @@ export function createApp({ config, cols, logger, telegrafOptions, overrides = {
   });
 
   let expiryTimer = null;
+  let purgeTimer = null;
 
   return {
     bot,
@@ -93,10 +95,19 @@ export function createApp({ config, cols, logger, telegrafOptions, overrides = {
       await sweep();
       expiryTimer = setInterval(sweep, config.expirySweepIntervalMs);
       expiryTimer.unref?.();
+      // Postgres has no TTL indexes: purge finished approvals/jobs past their retention hourly.
+      const purge = () =>
+        purgeExpiredRecords(db)
+          .then((n) => (n.approvals || n.jobs) && logger.info('purged expired records', n))
+          .catch((err) => logger.error('record purge failed', { err }));
+      await purge();
+      purgeTimer = setInterval(purge, 3_600_000);
+      purgeTimer.unref?.();
     },
 
     async stopBackground() {
       clearInterval(expiryTimer);
+      clearInterval(purgeTimer);
       await queue.stop();
     },
   };

@@ -10,99 +10,91 @@ export const FP_STATUS = Object.freeze({
  * Group-scoped media fingerprints. Fingerprinting is lazy: a video is only downloaded and analysed
  * when another video with a compatible duration shows up in the same group.
  */
-export function createFingerprintService({ cols, config }) {
+export function createFingerprintService({ db, config }) {
+  const get = (groupId, messageId) =>
+    db.one('select * from media_fingerprints where group_id = $1 and message_id = $2', [groupId, messageId]);
+
   return {
+    get,
+
     /** Record a newly seen video. Idempotent per (groupId, messageId). */
     async recordSeen(media) {
-      const now = new Date();
-      await cols.fingerprints.updateOne(
-        { groupId: media.groupId, messageId: media.messageId },
-        {
-          $setOnInsert: {
-            groupId: media.groupId,
-            messageId: media.messageId,
-            fileId: media.fileId,
-            fileUniqueId: media.fileUniqueId,
-            duration: media.duration ?? null,
-            width: media.width ?? null,
-            height: media.height ?? null,
-            fileSize: media.fileSize ?? null,
-            mimeType: media.mimeType ?? null,
-            uploaderId: media.uploaderId ?? null,
-            messageDate: media.messageDate ?? null,
-            status: FP_STATUS.pending,
-            frames: null,
-            deleted: false,
-            firstSeenAt: now,
-          },
-        },
-        { upsert: true },
+      await db.query(
+        `insert into media_fingerprints
+           (group_id, message_id, file_id, file_unique_id, duration, width, height, file_size, mime_type, uploader_id, message_date)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         on conflict (group_id, message_id) do nothing`,
+        [
+          media.groupId,
+          media.messageId,
+          media.fileId,
+          media.fileUniqueId,
+          media.duration ?? null,
+          media.width ?? null,
+          media.height ?? null,
+          media.fileSize ?? null,
+          media.mimeType ?? null,
+          media.uploaderId ?? null,
+          media.messageDate ?? null,
+        ],
       );
-      return cols.fingerprints.findOne({ groupId: media.groupId, messageId: media.messageId });
-    },
-
-    get(groupId, messageId) {
-      return cols.fingerprints.findOne({ groupId, messageId });
+      return get(media.groupId, media.messageId);
     },
 
     /** Stage 1: same Telegram media (file_unique_id) already posted in this group. */
     findExact(groupId, fileUniqueId, excludeMessageId) {
-      return cols.fingerprints.findOne(
-        { groupId, fileUniqueId, deleted: { $ne: true }, messageId: { $ne: excludeMessageId } },
-        { sort: { firstSeenAt: 1 } },
+      return db.one(
+        `select * from media_fingerprints
+         where group_id = $1 and file_unique_id = $2 and not deleted and message_id <> $3
+         order by first_seen_at asc, id asc limit 1`,
+        [groupId, fileUniqueId, excludeMessageId],
       );
     },
 
     /**
      * Stage 2 candidates: earlier, non-deleted videos in the same group with a compatible duration.
      * Cheap metadata filtering keeps the number of expensive frame comparisons bounded.
+     * Videos sent as files have no duration until fingerprinted, so they stay candidates.
      */
-    async findCandidates(groupId, messageId, duration, seenBefore = new Date()) {
-      const query = {
-        groupId,
-        messageId: { $ne: messageId },
-        firstSeenAt: { $lte: seenBefore },
-        deleted: { $ne: true },
-        status: { $ne: FP_STATUS.unavailable },
-      };
-      if (Number.isFinite(duration) && duration > 0) {
-        const { min, max } = durationWindow(duration, {
-          toleranceSec: config.durationToleranceSec,
-          tolerancePct: config.durationTolerancePct,
-        });
-        // Videos sent as files have no duration until fingerprinted, so they stay candidates.
-        query.$or = [{ duration: { $gte: min, $lte: max } }, { duration: null }];
-      }
-      return cols.fingerprints.find(query).sort({ firstSeenAt: -1 }).limit(config.maxCandidates).toArray();
+    findCandidates(groupId, messageId, duration, seenBefore = new Date()) {
+      const hasDuration = Number.isFinite(duration) && duration > 0;
+      const { min, max } = hasDuration
+        ? durationWindow(duration, { toleranceSec: config.durationToleranceSec, tolerancePct: config.durationTolerancePct })
+        : { min: null, max: null };
+      return db.query(
+        `select * from media_fingerprints
+         where group_id = $1 and message_id <> $2 and first_seen_at <= $3
+           and not deleted and status <> 'unavailable'
+           and ($4::float8 is null or duration is null or duration between $4 and $5)
+         order by first_seen_at desc, id desc
+         limit $6`,
+        [groupId, messageId, seenBefore, min, max, config.maxCandidates],
+      );
     },
 
     async saveFrames(groupId, messageId, result) {
-      await cols.fingerprints.updateOne(
-        { groupId, messageId },
-        {
-          $set: {
-            status: FP_STATUS.ready,
-            frames: result.frames,
-            informativeFrames: result.informativeFrames,
-            duration: result.duration,
-            width: result.width,
-            height: result.height,
-            fingerprintedAt: new Date(),
-          },
-        },
+      await db.query(
+        `update media_fingerprints set
+           status = 'ready', frames = $3, informative_frames = $4, duration = $5, width = $6, height = $7,
+           fingerprinted_at = now()
+         where group_id = $1 and message_id = $2`,
+        [groupId, messageId, JSON.stringify(result.frames), result.informativeFrames, result.duration, result.width, result.height],
       );
     },
 
     async markUnavailable(groupId, messageId, reason) {
-      await cols.fingerprints.updateOne(
-        { groupId, messageId },
-        { $set: { status: FP_STATUS.unavailable, unavailableReason: reason, updatedAt: new Date() } },
+      await db.query(
+        `update media_fingerprints set status = 'unavailable', unavailable_reason = $3 where group_id = $1 and message_id = $2`,
+        [groupId, messageId, reason],
       );
     },
 
     /** Deleted duplicates are excluded from future matching. */
     async markDeleted(groupId, messageId) {
-      await cols.fingerprints.updateOne({ groupId, messageId }, { $set: { deleted: true, deletedAt: new Date() } });
+      await db.query('update media_fingerprints set deleted = true, deleted_at = now() where group_id = $1 and message_id = $2', [
+        groupId,
+        messageId,
+      ]);
     },
   };
 }

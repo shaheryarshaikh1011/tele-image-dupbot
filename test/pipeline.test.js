@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import { approvalCallbackData } from '../src/services/approvals.js';
-import { ADMIN, createHarness, MEMBER, OWNER } from './helpers/harness.js';
+import { ADMIN, createHarness, GROUP, MEMBER, OWNER } from './helpers/harness.js';
 import { hasFfmpeg, makeTestVideos } from './helpers/videos.js';
 
 describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpeg() && 'ffmpeg not installed' }, () => {
@@ -29,11 +29,11 @@ describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpe
 
   test('a re-encoded, resized copy is flagged after analysis; admin can delete it', async () => {
     const original = await h.postVideo(MEMBER, { fileId: 'orig', duration: 6 });
-    assert.equal(await h.cols.jobs.countDocuments({}), 0, 'first video: no candidates, nothing queued');
+    assert.equal(await h.count('processing_jobs'), 0, 'first video: no candidates, nothing queued');
     assert.equal(h.downloads.length, 0, 'lazy: nothing downloaded yet');
 
     const copy = await h.postVideo(ADMIN, { fileId: 'resized', duration: 6 });
-    assert.equal(await h.cols.jobs.countDocuments({ status: 'pending' }), 1);
+    assert.equal(await h.count('processing_jobs', `status = 'pending'`), 1);
     await h.app.services.queue.drain();
 
     assert.deepEqual(h.downloads.sort(), ['orig', 'resized'], 'both videos fingerprinted on demand');
@@ -45,12 +45,12 @@ describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpe
     assert.ok(req.score >= 0.9, `score ${req.score}`);
     assert.equal(req.details.threshold, 0.75);
 
-    const job = await h.cols.jobs.findOne({});
+    const job = await h.one('select * from processing_jobs limit 1');
     assert.equal(job.status, 'completed');
     assert.equal(job.result.outcome, 'visual_match');
     assert.ok(job.purgeAt);
 
-    await h.click(OWNER, approvalCallbackData(req._id, 'delete'));
+    await h.click(OWNER, approvalCallbackData(req.id, 'delete'));
     assert.deepEqual(h.api.state.deleted.map((d) => d.messageId), [copy]);
   });
 
@@ -61,7 +61,7 @@ describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpe
     await h.postVideo(MEMBER, { fileId: 'brighter', duration: 6 });
     await h.app.services.queue.drain();
     assert.equal(h.downloads.filter((f) => f === 'orig').length, 1);
-    assert.equal(await h.cols.approvals.countDocuments({}), 2);
+    assert.equal(await h.count('approval_requests'), 2);
   });
 
   test('unrelated videos with the same duration are not flagged', async () => {
@@ -69,15 +69,15 @@ describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpe
     await h.postVideo(MEMBER, { fileId: 'different', duration: 6 });
     await h.postVideo(MEMBER, { fileId: 'pattern', duration: 6 });
     await h.app.services.queue.drain();
-    assert.equal(await h.cols.approvals.countDocuments({}), 0);
-    const outcomes = (await h.cols.jobs.find({}).toArray()).map((j) => j.result.outcome);
+    assert.equal(await h.count('approval_requests'), 0);
+    const outcomes = (await h.rows('select * from processing_jobs order by created_at')).map((j) => j.result.outcome);
     assert.deepEqual(outcomes, ['no_match', 'no_match']);
   });
 
   test('videos with very different durations are never compared', async () => {
     await h.postVideo(MEMBER, { fileId: 'orig', duration: 6 });
     await h.postVideo(MEMBER, { fileId: 'resized', duration: 60 });
-    assert.equal(await h.cols.jobs.countDocuments({}), 0);
+    assert.equal(await h.count('processing_jobs'), 0);
     assert.equal(h.downloads.length, 0);
   });
 
@@ -92,14 +92,14 @@ describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpe
   test('files over the size limit are not downloaded (exact matching only)', async () => {
     await h.postVideo(MEMBER, { fileId: 'orig', duration: 6 });
     await h.postVideo(MEMBER, { fileId: 'resized', duration: 6, fileSize: 50 * 1024 * 1024 });
-    assert.equal(await h.cols.jobs.countDocuments({}), 0);
-    const fp = await h.cols.fingerprints.findOne({ fileId: 'resized' });
+    assert.equal(await h.count('processing_jobs'), 0);
+    const fp = await h.one(`select * from media_fingerprints where file_id = 'resized'`);
     assert.equal(fp.status, 'unavailable');
     assert.equal(fp.unavailableReason, 'too_large');
   });
 
   test('strict sensitivity raises the threshold', async () => {
-    await h.cols.groups.updateOne({}, { $set: { 'settings.sensitivity': 'strict' } });
+    await h.app.services.groups.updateSetting(GROUP.id, 'sensitivity', 'strict');
     await h.postVideo(MEMBER, { fileId: 'orig', duration: 6 });
     await h.postVideo(MEMBER, { fileId: 'resized', duration: 6 });
     await h.app.services.queue.drain();
@@ -112,11 +112,11 @@ describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpe
     await h.postVideo(MEMBER, { fileId: 'black', duration: 6 });
     await h.postVideo(MEMBER, { fileId: 'garbage', duration: 6 });
     await h.app.services.queue.drain();
-    const jobs = await h.cols.jobs.find({}).sort({ createdAt: 1 }).toArray();
+    const jobs = await h.rows('select * from processing_jobs order by created_at');
     assert.deepEqual(jobs.map((j) => j.status), ['completed', 'completed']);
     assert.equal(jobs[0].result.outcome, 'not_enough_information');
     assert.equal(jobs[1].result.outcome, 'unavailable');
-    assert.equal(await h.cols.approvals.countDocuments({}), 0);
+    assert.equal(await h.count('approval_requests'), 0);
   });
 
   test('temporary files are cleaned up after processing and after failures', async () => {
@@ -133,7 +133,7 @@ describe('smart (visual) detection pipeline with real FFmpeg', { skip: !hasFfmpe
     await h.postVideo(MEMBER, { fileId: 'resized', duration: 6 });
     await h.groupCommand(OWNER, '/disable');
     await h.app.services.queue.drain();
-    const job = await h.cols.jobs.findOne({});
+    const job = await h.one('select * from processing_jobs limit 1');
     assert.equal(job.status, 'skipped');
     assert.equal(h.downloads.length, 0);
   });
@@ -154,33 +154,33 @@ describe('job queue reliability', () => {
     await h.postVideo(MEMBER, { fileId: 'missing2', duration: 6 });
     const q = h.app.services.queue;
     await q.drain();
-    let job = await h.cols.jobs.findOne({});
+    let job = await h.one('select * from processing_jobs limit 1');
     assert.equal(job.status, 'pending');
     assert.equal(job.attempts, 1);
     assert.ok(new Date(job.runAfter) > new Date(), 'backoff scheduled');
     assert.match(job.lastError, /no fixture/);
 
-    await h.cols.jobs.updateOne({ _id: job._id }, { $set: { runAfter: new Date(0) } });
+    await h.rows(`update processing_jobs set run_after = now() - interval '1 second' where id = $1`, [job.id]);
     await q.drain();
-    job = await h.cols.jobs.findOne({});
+    job = await h.one('select * from processing_jobs limit 1');
     assert.equal(job.status, 'failed');
     assert.equal(job.attempts, 2);
-    assert.ok(await h.cols.audit.findOne({ type: 'analysis_failed' }));
+    assert.ok(await h.one(`select * from audit_logs where type = 'analysis_failed'`));
   });
 
   test('jobs stuck in processing after a restart are re-queued', async () => {
     const t = new Date(Date.now() - 60 * 60_000);
-    await h.cols.jobs.insertOne({ _id: 'g:1', groupId: -1, messageId: 1, status: 'processing', attempts: 1, lockedAt: t, workerId: 'dead', runAfter: t, createdAt: t });
-    await h.cols.jobs.insertOne({ _id: 'g:2', groupId: -1, messageId: 2, status: 'processing', attempts: 2, lockedAt: t, workerId: 'dead', runAfter: t, createdAt: t });
+    await h.rows(`insert into processing_jobs (id, group_id, message_id, status, attempts, locked_at, worker_id, run_after, created_at) values ($1, -1, $2, 'processing', $3, $4, $5, $4, $4)`, ['g:1', 1, 1, t, 'dead']);
+    await h.rows(`insert into processing_jobs (id, group_id, message_id, status, attempts, locked_at, worker_id, run_after, created_at) values ($1, -1, $2, 'processing', $3, $4, $5, $4, $4)`, ['g:2', 2, 2, t, 'dead']);
     const r = await h.app.services.queue.recoverStale({ startup: true });
     assert.deepEqual(r, { requeued: 1, failed: 1 });
-    assert.equal((await h.cols.jobs.findOne({ _id: 'g:1' })).status, 'pending');
-    assert.equal((await h.cols.jobs.findOne({ _id: 'g:2' })).status, 'failed');
+    assert.equal((await h.one(`select * from processing_jobs where id = 'g:1'`)).status, 'pending');
+    assert.equal((await h.one(`select * from processing_jobs where id = 'g:2'`)).status, 'failed');
   });
 
   test('periodic recovery only touches jobs locked longer than the stale window', async () => {
     const fresh = new Date();
-    await h.cols.jobs.insertOne({ _id: 'g:3', groupId: -1, messageId: 3, status: 'processing', attempts: 1, lockedAt: fresh, workerId: 'other', runAfter: fresh, createdAt: fresh });
+    await h.rows(`insert into processing_jobs (id, group_id, message_id, status, attempts, locked_at, worker_id, run_after, created_at) values ($1, -1, $2, 'processing', $3, $4, $5, $4, $4)`, ['g:3', 3, 1, fresh, 'other']);
     const r = await h.app.services.queue.recoverStale();
     assert.deepEqual(r, { requeued: 0, failed: 0 });
   });
@@ -199,12 +199,12 @@ describe('job queue reliability', () => {
     await h.postVideo(MEMBER, { fileId: 'missing2', duration: 6 });
     for (let i = 0; i < 50; i += 1) {
       // eslint-disable-next-line no-await-in-loop
-      const job = await h.cols.jobs.findOne({});
+      const job = await h.one('select * from processing_jobs limit 1');
       if (job?.attempts >= 1 && job.status !== 'processing') break;
       // eslint-disable-next-line no-await-in-loop
       await new Promise((r) => setTimeout(r, 20));
     }
-    const job = await h.cols.jobs.findOne({});
+    const job = await h.one('select * from processing_jobs limit 1');
     assert.equal(job.attempts, 1);
     await h.app.stopBackground();
   });
